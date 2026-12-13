@@ -1,6 +1,6 @@
 """
-FRDX BTC Pro Signals -> Telegram bot
------------------------------------
+FRDX Crypto Pro Signals -> Telegram bot
+--------------------------------------
 TradingView indicator "FRDX BTC Pro Signals" ka same logic (8 checks ka score,
 Normal / Strong signal, ATR wala SL + 3 Targets) Python me.
 Delta Exchange ki free public API se candles leta hai aur signal aane par
@@ -11,7 +11,7 @@ Sirf Python ki built-in libraries use hoti hain, kuch install nahi karna.
 Environment variables:
   TELEGRAM_TOKEN    BotFather se mila token            (zaroori)
   TELEGRAM_CHAT_ID  aapka Telegram chat id              (zaroori)
-  SYMBOL            default "BTCUSD"
+  SYMBOLS           comma se alag coins, default "BTCUSD,ETHUSD,SOLUSD,XRPUSD,ZECUSD,LTCUSD,DOGEUSD,BNBUSD"
   TIMEFRAME         default "15m"  (1m,3m,5m,15m,30m,1h,2h,4h,6h,1d)
   HTF               default "4h"   (higher timeframe trend filter)
   DELTA_API         default "https://api.india.delta.exchange"
@@ -38,7 +38,8 @@ VOL_LEN, VOL_MULT = 20, 1.5
 ATR_LEN, SL_MULT = 14, 1.5
 TP1_R, TP2_R, TP3_R = 1.0, 2.0, 3.0
 
-SYMBOL = os.environ.get("SYMBOL", "BTCUSD")
+DEFAULT_SYMBOLS = "BTCUSD,ETHUSD,SOLUSD,XRPUSD,ZECUSD,LTCUSD,DOGEUSD,BNBUSD"
+SYMBOLS = [x.strip().upper() for x in os.environ.get("SYMBOLS", DEFAULT_SYMBOLS).split(",") if x.strip()]
 TIMEFRAME = os.environ.get("TIMEFRAME", "15m")
 HTF = os.environ.get("HTF", "4h")
 API = os.environ.get("DELTA_API", "https://api.india.delta.exchange").rstrip("/")
@@ -62,7 +63,7 @@ def http_json(url, data=None):
         return json.loads(r.read().decode())
 
 
-def fetch_candles(res, bars):
+def fetch_candles(symbol, res, bars):
     """Sirf band ho chuki candles lautata hai (purani se nayi)."""
     step = RES_SEC[res]
     end = int(time.time())
@@ -72,10 +73,10 @@ def fetch_candles(res, bars):
     s = start
     while s < end:
         e = min(s + chunk * step, end)
-        q = urllib.parse.urlencode({"resolution": res, "symbol": SYMBOL, "start": s, "end": e})
+        q = urllib.parse.urlencode({"resolution": res, "symbol": symbol, "start": s, "end": e})
         data = http_json(f"{API}/v2/history/candles?{q}")
         if not data.get("success", True):
-            raise RuntimeError(f"Delta API error: {data}")
+            raise RuntimeError(f"Delta API error ({symbol}): {data}")
         for c in data.get("result") or []:
             rows[int(c["time"])] = c
         s = e
@@ -89,7 +90,7 @@ def fetch_candles(res, bars):
                     "low": float(c["low"]), "close": float(c["close"]),
                     "volume": float(c.get("volume") or 0)})
     if len(out) < 250:
-        raise RuntimeError(f"{res} ki sirf {len(out)} candles mili, kam se kam 250 chahiye")
+        raise RuntimeError(f"{symbol} {res} ki sirf {len(out)} candles mili, kam se kam 250 chahiye")
     return out
 
 
@@ -329,7 +330,18 @@ def send_telegram(text):
 
 
 def fmt_price(x):
-    return f"{x:,.1f}"
+    a = abs(x)
+    if a >= 1000:
+        d = 1
+    elif a >= 10:
+        d = 2
+    elif a >= 1:
+        d = 3
+    elif a >= 0.01:
+        d = 5
+    else:
+        d = 8
+    return f"{x:,.{d}f}"
 
 
 def fmt_time(ts, step):
@@ -337,10 +349,10 @@ def fmt_time(ts, step):
     return close_t.strftime("%d %b, %I:%M %p IST")
 
 
-def signal_text(s, step):
+def signal_text(symbol, s, step):
     icon = {"STRONG BUY": "🟢🟢", "BUY": "🟢", "SELL": "🔴", "STRONG SELL": "🔴🔴"}[s["name"]]
     return (
-        f"{icon} {s['name']}  {SYMBOL} ({TIMEFRAME})\n\n"
+        f"{icon} {s['name']}  {symbol} ({TIMEFRAME})\n\n"
         f"Entry: {fmt_price(s['entry'])}\n"
         f"Stop Loss: {fmt_price(s['sl'])}\n"
         f"T1: {fmt_price(s['tp1'])}\n"
@@ -356,9 +368,17 @@ def signal_text(s, step):
 def load_state():
     try:
         with open(STATE_FILE) as f:
-            return json.load(f)
+            st = json.load(f)
     except (FileNotFoundError, json.JSONDecodeError):
-        return None
+        return {"timeframe": TIMEFRAME, "symbols": {}}
+    if "symbols" not in st:  # purana (sirf BTC wala) format
+        old = {}
+        if st.get("symbol") and st.get("timeframe") == TIMEFRAME:
+            old[st["symbol"]] = st.get("last_sent", 0)
+        st = {"timeframe": st.get("timeframe"), "symbols": old}
+    if st.get("timeframe") != TIMEFRAME:
+        st = {"timeframe": TIMEFRAME, "symbols": {}}
+    return st
 
 
 def save_state(st):
@@ -367,45 +387,64 @@ def save_state(st):
 
 
 # ---------------- MAIN ----------------
-def run_once():
-    step = RES_SEC[TIMEFRAME]
-    ltf = fetch_candles(TIMEFRAME, LTF_BARS)
-    htf = fetch_candles(HTF, HTF_BARS)
+SIG_NAMES = {2: "STRONG BUY", 1: "BUY", -1: "SELL", -2: "STRONG SELL", 0: "WAIT"}
+
+
+def check_symbol(symbol, state, step):
+    """Ek coin check karo. Naya coin ho to uski current halat lautao (welcome msg ke liye)."""
+    ltf = fetch_candles(symbol, TIMEFRAME, LTF_BARS)
+    htf = fetch_candles(symbol, HTF, HTF_BARS)
     signals, rows, times = compute(ltf, htf)
     last_t = times[-1]
-    state = load_state()
+    syms = state["symbols"]
 
-    if state is None or state.get("timeframe") != TIMEFRAME or state.get("symbol") != SYMBOL:
+    if symbol not in syms:  # pehli baar: purane signal mat bhejo, bas yaad rakho
+        syms[symbol] = last_t
         r = rows[-1]
-        sig_names = {2: "STRONG BUY", 1: "BUY", -1: "SELL", -2: "STRONG SELL", 0: "WAIT"}
-        send_telegram(
-            f"✅ FRDX BTC bot chalu ho gaya\n{SYMBOL} ({TIMEFRAME}), HTF {HTF}\n\n"
-            f"HTF Trend: {r['htf']}\n"
-            f"Bull Score: {r['bull']}/8 | Bear Score: {r['bear']}/8\n"
-            f"Last Signal: {sig_names[r['last_sig']]}\n\n"
-            f"Ab har naya signal yahin aayega."
-        )
-        save_state({"symbol": SYMBOL, "timeframe": TIMEFRAME, "last_sent": last_t})
-        print("Started. State saved.")
-        return
+        return f"{symbol}: {SIG_NAMES[r['last_sig']]} (Bull {r['bull']}/8, Bear {r['bear']}/8, HTF {r['htf']})"
 
-    last_sent = state.get("last_sent", 0)
     oldest_ok = last_t - (MAX_LOOKBACK_BARS - 1) * step
-    new = [s for s in signals if s["time"] > last_sent and s["time"] >= oldest_ok]
+    new = [s for s in signals if s["time"] > syms[symbol] and s["time"] >= oldest_ok]
     for s in new:
-        send_telegram(signal_text(s, step))
-        print("Sent:", s["name"], s["time"])
-    if new:
-        state["last_sent"] = new[-1]["time"]
+        send_telegram(signal_text(symbol, s, step))
+        print("Sent:", symbol, s["name"], s["time"])
+        syms[symbol] = s["time"]
         save_state(state)
-    else:
+    if not new:
         r = rows[-1]
-        print(f"No new signal. Bull {r['bull']}/8 Bear {r['bear']}/8, candle {fmt_time(last_t, step)}")
+        print(f"{symbol}: no new signal. Bull {r['bull']}/8 Bear {r['bear']}/8, candle {fmt_time(last_t, step)}")
+    return None
+
+
+def run_once():
+    step = RES_SEC[TIMEFRAME]
+    state = load_state()
+    before = json.dumps(state, sort_keys=True)
+    added, errors = [], []
+    for symbol in SYMBOLS:
+        try:
+            info = check_symbol(symbol, state, step)
+            if info:
+                added.append(info)
+        except Exception as e:  # ek coin fail ho to baaki chalte rahein
+            errors.append(f"{symbol}: {e}")
+            print("Error", symbol, e)
+
+    if added:
+        send_telegram(
+            f"✅ FRDX Crypto bot: {len(added)} coin track hone lage ({TIMEFRAME}, HTF {HTF})\n\n"
+            + "\n".join(added)
+            + "\n\nAb inke har naye signal yahin aayenge."
+        )
+    if json.dumps(state, sort_keys=True) != before:
+        save_state(state)
+    if errors and len(errors) == len(SYMBOLS):
+        raise RuntimeError("Saare coins fail: " + " | ".join(errors))
 
 
 def main():
     if os.environ.get("TEST") == "1":
-        send_telegram("🔔 Test message: FRDX BTC bot Telegram se jud gaya hai.")
+        send_telegram("🔔 Test message: FRDX Crypto bot Telegram se jud gaya hai.")
         return
     if os.environ.get("LOOP") == "1":
         step = RES_SEC[TIMEFRAME]
