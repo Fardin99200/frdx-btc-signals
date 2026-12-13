@@ -1,13 +1,15 @@
 name: FRDX Crypto Signals
 
+# Bot ek run me ~5.5 ghante lagatar chalta hai (har candle close ke ~20 sec baad check),
+# phir khud agla run chalu kar deta hai. Schedule sirf backup hai, agar chain toot jaye.
 on:
   schedule:
-    # Har 15 minute, candle close ke ~1 minute baad (UTC time)
-    - cron: "1,16,31,46 * * * *"
+    - cron: "7,37 * * * *"
   workflow_dispatch: {}
 
 permissions:
   contents: write
+  actions: write
 
 concurrency:
   group: frdx-bot
@@ -16,24 +18,37 @@ concurrency:
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 345
     steps:
       - uses: actions/checkout@v4
 
-      - name: Signal check
+      - name: Signal loop
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           SYMBOLS: "BTCUSD,ETHUSD,SOLUSD,XRPUSD,ZECUSD,LTCUSD,DOGEUSD,BNBUSD"
           TIMEFRAME: "15m"
           HTF: "4h"
+          LOOP_MINUTES: "330"
+          PYTHONUNBUFFERED: "1"
         run: python3 frdx_signals.py
 
       - name: Save state
+        if: always()
         run: |
           if [ -f state.json ]; then
             git config user.name "frdx-bot"
             git config user.email "frdx-bot@users.noreply.github.com"
             git add state.json
-            git diff --cached --quiet || (git commit -m "bot state" && git push)
+            if ! git diff --cached --quiet; then
+              git commit -m "bot state"
+              git pull --rebase origin main || true
+              git push || true
+            fi
           fi
+
+      - name: Agla run chalu karo
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run frdx.yml --ref main -R "${{ github.repository }}"
