@@ -1,4 +1,4 @@
-name: FRDX BTC Signals
+name: FRDX Crypto Signals
 
 on:
   schedule:
@@ -16,7 +16,7 @@ concurrency:
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
@@ -24,7 +24,7 @@ jobs:
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          SYMBOL: "BTCUSD"
+          SYMBOLS: "BTCUSD,ETHUSD,SOLUSD,XRPUSD,ZECUSD,LTCUSD,DOGEUSD,BNBUSD"
           TIMEFRAME: "15m"
           HTF: "4h"
         run: python3 frdx_signals.py
