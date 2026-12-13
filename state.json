@@ -1,5 +1,13 @@
 {
-  "symbol": "BTCUSD",
   "timeframe": "15m",
-  "last_sent": 1797141600
+  "symbols": {
+    "BTCUSD": 1797141600,
+    "ETHUSD": 1797147900,
+    "SOLUSD": 1797147900,
+    "XRPUSD": 1797147900,
+    "ZECUSD": 1797147900,
+    "LTCUSD": 1797147900,
+    "DOGEUSD": 1797147900,
+    "BNBUSD": 1797147900
+  }
 }
