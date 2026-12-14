@@ -361,7 +361,7 @@ def compute(ltf, htf):
 
         rows.append({"bull": bull, "bear": bear, "rsi": r[i], "adx": adx[i],
                      "htf": "UP" if htf_bull else "DOWN" if htf_bear else "SIDEWAYS",
-                     "last_sig": last_sig})
+                     "last_sig": last_sig, "close": c[i], "atr": atr[i]})
 
         # ---- Emergency exit: khule trade par nazar ----
         if trade is not None:
@@ -581,11 +581,21 @@ def news_text(item, a):
             else:
                 match = "❌ chart ulta hai, wait karo"
             lines.append(f"Chart: {chart} (Bull {tech['bull']}/8, Bear {tech['bear']}/8), {match}")
+            if tech.get("atr"):
+                e, d = tech["close"], a["dir"]
+                sl = e - d * tech["atr"] * SL_MULT
+                risk = abs(e - sl)
+                lines.append(f"Entry (approx): {fmt_price(e)}")
+                lines.append(f"Stop Loss: {fmt_price(sl)} ({pct(e, sl)})")
+                for k, rr in (("T1", TP1_R), ("T2", TP2_R), ("T3", TP3_R)):
+                    tp = e + d * risk * rr
+                    lines.append(f"{k}: {fmt_price(tp)} ({pct(e, tp)})")
         lines.append("")
     age = ""
     if item["pub"]:
         age = f" · {int((time.time() - item['pub']) // 60)} min pehle"
     lines += [item["title"], f"{item['source']}{age}", item["link"], "",
+              "Entry pichli candle ka close hai, trade se pehle abhi ka price dekh lo. Hamesha SL lagao.",
               "Jhukav headline ke shabdon se nikala hai. Trade tabhi socho jab chart signal bhi same side ho."]
     return "\n".join(lines)
 
