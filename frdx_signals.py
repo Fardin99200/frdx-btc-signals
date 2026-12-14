@@ -50,7 +50,8 @@ STATE_FILE = os.environ.get("STATE_FILE", os.path.join(os.path.dirname(os.path.a
 
 LTF_BARS = 1500   # EMA 200 ko settle hone ke liye kaafi history
 HTF_BARS = 400
-MAX_LOOKBACK_BARS = 8  # bot late chale to bhi pichle itne candles ke signal bhej dega
+MAX_LOOKBACK_BARS = 2  # sirf taaza signal bhejo, purane chhoote hue nahi
+EXIT_OPP_SCORE = 4     # trade ke ulta score itna ho jaye to emergency exit
 
 RES_SEC = {"1m": 60, "3m": 180, "5m": 300, "15m": 900, "30m": 1800, "1h": 3600,
            "2h": 7200, "4h": 14400, "6h": 21600, "1d": 86400}
@@ -262,6 +263,7 @@ def compute(ltf, htf):
         return h_fast[k], h_slow[k]
 
     last_sig = 0
+    trade = None
     signals = []
     rows = []
     for i in range(len(c)):
@@ -271,26 +273,31 @@ def compute(ltf, htf):
         vol_spike = gt(v[i], None if vol_avg[i] is None else vol_avg[i] * VOL_MULT)
         hprev = hist[i - 1] if i > 0 else None
 
-        bull = sum([
-            gt(ema_f[i], ema_s[i]),
-            gt(c[i], ema_t[i]),
-            st_bull,
-            gt(hist[i], 0) and gt(hist[i], hprev),
-            gt(r[i], 50) and lt(r[i], 75),
-            vol_spike and c[i] > o[i],
-            htf_bull,
-            gt(adx[i], ADX_TH) and gt(di_p[i], di_m[i]),
-        ])
-        bear = sum([
-            lt(ema_f[i], ema_s[i]),
-            lt(c[i], ema_t[i]),
-            not st_bull,
-            lt(hist[i], 0) and lt(hist[i], hprev),
-            lt(r[i], 50) and gt(r[i], 25),
-            vol_spike and c[i] < o[i],
-            htf_bear,
-            gt(adx[i], ADX_TH) and gt(di_m[i], di_p[i]),
-        ])
+        # (check, weight) - Surety ke liye har check ka wazan
+        bull_checks = [
+            (htf_bull, 15),
+            (st_bull, 15),
+            (gt(c[i], ema_t[i]), 15),
+            (gt(ema_f[i], ema_s[i]), 10),
+            (gt(hist[i], 0) and gt(hist[i], hprev), 10),
+            (gt(adx[i], ADX_TH) and gt(di_p[i], di_m[i]), 15),
+            (gt(r[i], 50) and lt(r[i], 75), 10),
+            (vol_spike and c[i] > o[i], 10),
+        ]
+        bear_checks = [
+            (htf_bear, 15),
+            (not st_bull, 15),
+            (lt(c[i], ema_t[i]), 15),
+            (lt(ema_f[i], ema_s[i]), 10),
+            (lt(hist[i], 0) and lt(hist[i], hprev), 10),
+            (gt(adx[i], ADX_TH) and gt(di_m[i], di_p[i]), 15),
+            (lt(r[i], 50) and gt(r[i], 25), 10),
+            (vol_spike and c[i] < o[i], 10),
+        ]
+        bull = sum(1 for ok, _ in bull_checks if ok)
+        bear = sum(1 for ok, _ in bear_checks if ok)
+        bull_sure = max(0, min(100, sum(w for ok, w in bull_checks if ok) - 5 * bear))
+        bear_sure = max(0, min(100, sum(w for ok, w in bear_checks if ok) - 5 * bull))
 
         name = None
         if bull >= STRONG_TH and bear <= 2 and last_sig < 2:
@@ -306,16 +313,47 @@ def compute(ltf, htf):
                      "htf": "UP" if htf_bull else "DOWN" if htf_bear else "SIDEWAYS",
                      "last_sig": last_sig})
 
+        # ---- Emergency exit: khule trade par nazar ----
+        if trade is not None:
+            sig_dir = 0 if name is None else (1 if "BUY" in name else -1)
+            why = None
+            if sig_dir == -trade["dir"]:
+                why = f"Ulta signal aa gaya ({name})"
+            elif sig_dir == 0:
+                if trade["dir"] == 1:
+                    if l[i] <= trade["sl"] or h[i] >= trade["tp3"]:
+                        trade = None  # SL ya T3 lag gaya, trade khatam
+                    elif not st_bull:
+                        why = "Supertrend SELL side palat gaya"
+                    elif bear >= EXIT_OPP_SCORE:
+                        why = f"Bear score {bear}/8 tak badh gaya"
+                else:
+                    if h[i] >= trade["sl"] or l[i] <= trade["tp3"]:
+                        trade = None
+                    elif st_bull:
+                        why = "Supertrend BUY side palat gaya"
+                    elif bull >= EXIT_OPP_SCORE:
+                        why = f"Bull score {bull}/8 tak badh gaya"
+            if why and trade is not None:
+                pnl = (c[i] - trade["entry"]) / trade["entry"] * 100 * trade["dir"]
+                signals.append({"kind": "exit", "time": t[i], "trade": trade, "why": why,
+                                "price": c[i], "pnl": pnl})
+                trade = None
+
         if name and atr[i] is not None:
             d = 1.0 if "BUY" in name else -1.0
             entry = c[i]
             sl = entry - d * atr[i] * SL_MULT
             risk = abs(entry - sl)
-            signals.append({
-                "time": t[i], "name": name, "entry": entry, "sl": sl,
+            sig = {
+                "kind": "signal", "time": t[i], "name": name, "entry": entry, "sl": sl,
                 "tp1": entry + d * risk * TP1_R, "tp2": entry + d * risk * TP2_R,
                 "tp3": entry + d * risk * TP3_R, "bull": bull, "bear": bear,
-            })
+                "sure": bull_sure if d > 0 else bear_sure, "dir": int(d),
+                "strong": name.startswith("STRONG"),
+            }
+            signals.append(sig)
+            trade = sig
     return signals, rows, t
 
 
@@ -350,18 +388,53 @@ def fmt_time(ts, step):
     return close_t.strftime("%d %b, %I:%M %p IST")
 
 
+def sure_label(x):
+    if x >= 85:
+        return "Very High"
+    if x >= 70:
+        return "High"
+    if x >= 55:
+        return "Medium"
+    return "Low"
+
+
+def sure_bar(x):
+    n = int(round(x / 10))
+    return "▰" * n + "▱" * (10 - n)
+
+
+def pct(a, b):
+    return f"{(b - a) / a * 100:+.2f}%"
+
+
 def signal_text(symbol, s, step):
     icon = {"STRONG BUY": "🟢🟢", "BUY": "🟢", "SELL": "🔴", "STRONG SELL": "🔴🔴"}[s["name"]]
+    e = s["entry"]
     return (
-        f"{icon} {s['name']}  {symbol} ({TIMEFRAME})\n\n"
-        f"Entry: {fmt_price(s['entry'])}\n"
-        f"Stop Loss: {fmt_price(s['sl'])}\n"
-        f"T1: {fmt_price(s['tp1'])}\n"
-        f"T2: {fmt_price(s['tp2'])}\n"
-        f"T3: {fmt_price(s['tp3'])}\n\n"
+        f"{icon} {s['name']}  {symbol} ({TIMEFRAME})\n"
+        f"Surety: {s['sure']}% ({sure_label(s['sure'])})\n{sure_bar(s['sure'])}\n\n"
+        f"Entry: {fmt_price(e)}\n"
+        f"Stop Loss: {fmt_price(s['sl'])} ({pct(e, s['sl'])})\n"
+        f"T1: {fmt_price(s['tp1'])} ({pct(e, s['tp1'])})\n"
+        f"T2: {fmt_price(s['tp2'])} ({pct(e, s['tp2'])})\n"
+        f"T3: {fmt_price(s['tp3'])} ({pct(e, s['tp3'])})\n\n"
         f"Score: Bull {s['bull']}/8 | Bear {s['bear']}/8\n"
         f"Candle close: {fmt_time(s['time'], step)}\n\n"
-        f"Hamesha SL lagao."
+        f"Surety signal ki taakat hai, jeet ki guarantee nahi. Hamesha SL lagao."
+    )
+
+
+def exit_text(symbol, ev, step):
+    tr = ev["trade"]
+    return (
+        f"⚠️ EMERGENCY EXIT  {symbol} ({TIMEFRAME})\n\n"
+        f"Aapka {tr['name']} trade ab kamzor ho gaya hai.\n"
+        f"Wajah: {ev['why']}\n\n"
+        f"Entry: {fmt_price(tr['entry'])}\n"
+        f"Abhi: {fmt_price(ev['price'])} ({ev['pnl']:+.2f}%)\n"
+        f"Stop Loss tha: {fmt_price(tr['sl'])}\n\n"
+        f"SL ka wait mat karo, trade band karne ka socho.\n"
+        f"Candle close: {fmt_time(ev['time'], step)}"
     )
 
 
@@ -406,12 +479,21 @@ def check_symbol(symbol, state, step):
 
     oldest_ok = last_t - (MAX_LOOKBACK_BARS - 1) * step
     new = [s for s in signals if s["time"] > syms[symbol] and s["time"] >= oldest_ok]
+    sent = 0
     for s in new:
-        send_telegram(signal_text(symbol, s, step))
-        print("Sent:", symbol, s["name"], s["time"])
+        if s["kind"] == "signal" and s["strong"]:
+            send_telegram(signal_text(symbol, s, step))
+            print("Sent:", symbol, s["name"], f"{s['sure']}%", s["time"])
+            sent += 1
+        elif s["kind"] == "exit" and s["trade"]["strong"]:
+            send_telegram(exit_text(symbol, s, step))
+            print("Sent EXIT:", symbol, s["why"], s["time"])
+            sent += 1
+        else:
+            print("Skip (normal):", symbol, s.get("name") or s.get("why"), s["time"])
         syms[symbol] = s["time"]
         save_state(state)
-    if not new:
+    if not sent:
         r = rows[-1]
         print(f"{symbol}: no new signal. Bull {r['bull']}/8 Bear {r['bear']}/8, candle {fmt_time(last_t, step)}")
     return None
