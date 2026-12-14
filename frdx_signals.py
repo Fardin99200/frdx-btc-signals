@@ -21,9 +21,14 @@ Environment variables:
 """
 
 import bisect
+import hashlib
+import html
 import json
 import os
+import re
 import time
+import xml.etree.ElementTree as ET
+from email.utils import parsedate_to_datetime
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -56,6 +61,51 @@ EXIT_OPP_SCORE = 4     # trade ke ulta score itna ho jaye to emergency exit
 RES_SEC = {"1m": 60, "3m": 180, "5m": 300, "15m": 900, "30m": 1800, "1h": 3600,
            "2h": 7200, "4h": 14400, "6h": 21600, "1d": 86400}
 IST = timezone(timedelta(hours=5, minutes=30))
+
+# ---------------- NEWS SETTINGS ----------------
+NEWS_FEEDS = [
+    ("Cointelegraph", "https://cointelegraph.com/rss"),
+    ("CoinDesk", "https://www.coindesk.com/arc/outboundfeeds/rss/"),
+    ("Decrypt", "https://decrypt.co/feed"),
+]
+NEWS_EVERY_SEC = 300        # har 5 minute news check
+NEWS_MAX_AGE_MIN = 180      # 3 ghante se purani news nahi bhejni
+NEWS_MIN_SCORE = 2          # kam se kam itna bullish/bearish jhukav ho tabhi bhejo
+NEWS_MAX_PER_CHECK = 4      # ek baar me zyada se zyada itni news
+
+COIN_WORDS = {
+    "BTCUSD": ["bitcoin", "btc"],
+    "ETHUSD": ["ethereum", "ether", "eth"],
+    "SOLUSD": ["solana", "sol"],
+    "XRPUSD": ["xrp", "ripple"],
+    "ZECUSD": ["zcash", "zec"],
+    "LTCUSD": ["litecoin", "ltc"],
+    "DOGEUSD": ["dogecoin", "doge"],
+    "BNBUSD": ["bnb", "binance coin"],
+}
+# Poore market wali news (Fed, SEC, ETF...) -> BTC aur ETH par asar
+MARKET_WORDS = ["crypto market", "federal reserve", "fed", "interest rate", "rate cut", "rate hike",
+                "inflation", "cpi", "sec", "etf", "liquidation", "liquidations"]
+BULL_WORDS = {
+    "approve": 2, "approved": 2, "approval": 2, "inflow": 2, "inflows": 2, "surge": 2, "surges": 2,
+    "rally": 2, "rallies": 2, "soar": 2, "soars": 2, "jump": 1, "jumps": 1, "gain": 1, "gains": 1,
+    "record high": 2, "all-time high": 2, "breakout": 1, "adoption": 1, "partnership": 1,
+    "launch": 1, "launches": 1, "upgrade": 1, "rate cut": 2, "bullish": 2, "buys": 1,
+    "accumulate": 1, "accumulation": 1, "reserve": 1, "listing": 1, "rebound": 1, "recovers": 1,
+}
+BEAR_WORDS = {
+    "hack": 3, "hacked": 3, "exploit": 3, "exploited": 3, "stolen": 2, "lawsuit": 2, "sues": 2,
+    "sued": 2, "ban": 2, "bans": 2, "banned": 2, "crash": 2, "crashes": 2, "plunge": 2, "plunges": 2,
+    "tumble": 2, "tumbles": 2, "drop": 1, "drops": 1, "falls": 1, "slump": 2, "outflow": 2,
+    "outflows": 2, "liquidation": 2, "liquidations": 2, "delist": 2, "delisting": 2, "reject": 2,
+    "rejects": 2, "rejected": 2, "rate hike": 2, "sell-off": 2, "selloff": 2, "investigation": 1,
+    "probe": 1, "fraud": 2, "bankrupt": 2, "bankruptcy": 2, "bearish": 2, "dump": 1, "crackdown": 2,
+    "seizure": 1, "seized": 1,
+}
+HIGH_IMPACT = ["hack", "exploit", "etf", "sec", "fed", "federal reserve", "rate cut", "rate hike",
+               "ban", "bankrupt", "lawsuit", "approval", "approved"]
+
+LAST_TECH = {}  # coin -> chart ki taaza halat (news message me dikhane ke liye)
 
 
 # ---------------- DATA ----------------
@@ -460,6 +510,119 @@ def save_state(st):
         json.dump(st, f, indent=2)
 
 
+# ---------------- NEWS ----------------
+def _has(text, word):
+    return re.search(r"(?<![a-z0-9])" + re.escape(word) + r"(?![a-z0-9])", text) is not None
+
+
+def fetch_feed(name, url):
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (frdx-news-bot)"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        root = ET.fromstring(r.read())
+    items = []
+    for it in root.iter("item"):
+        title = (it.findtext("title") or "").strip()
+        link = (it.findtext("link") or "").strip()
+        guid = (it.findtext("guid") or link or title).strip()
+        desc = re.sub(r"<[^>]+>", " ", html.unescape(it.findtext("description") or ""))
+        try:
+            pub = parsedate_to_datetime(it.findtext("pubDate") or "").timestamp()
+        except (TypeError, ValueError):
+            pub = None
+        items.append({"source": name, "title": html.unescape(title), "link": link.split("?utm")[0],
+                      "id": hashlib.sha1(guid.encode()).hexdigest()[:16], "desc": desc[:400], "pub": pub})
+    return items
+
+
+def analyse_news(item):
+    text = (item["title"] + " " + item["desc"]).lower()
+    title = item["title"].lower()
+    coins = [c for c, words in COIN_WORDS.items() if c in SYMBOLS and any(_has(text, w) for w in words)]
+    market = any(_has(title, w) for w in MARKET_WORDS)
+    if not coins and market:
+        coins = [c for c in ("BTCUSD", "ETHUSD") if c in SYMBOLS]
+    if not coins:
+        return None
+    bull = sum(w for k, w in BULL_WORDS.items() if _has(text, k))
+    bear = sum(w for k, w in BEAR_WORDS.items() if _has(text, k))
+    score = bull - bear
+    if abs(score) < NEWS_MIN_SCORE:
+        return None
+    impact = any(_has(text, w) for w in HIGH_IMPACT)
+    return {"coins": coins, "score": score, "dir": 1 if score > 0 else -1, "impact": impact,
+            "market": market and not any(any(_has(text, w) for w in COIN_WORDS[c]) for c in coins)}
+
+
+def news_surety(a, tech):
+    x = 40 + 12 * min(abs(a["score"]), 4) + (10 if a["impact"] else 0)
+    if tech is not None and tech["last_sig"] != 0:
+        if (tech["last_sig"] > 0) == (a["dir"] > 0):
+            x += 15
+        else:
+            x = min(x - 20, 60)  # chart ulta ho to surety kam
+    return max(5, min(95, x))
+
+
+def news_text(item, a):
+    side = "🟢 LONG side (Bullish)" if a["dir"] > 0 else "🔴 SHORT side (Bearish)"
+    lines = [f"📰 NEWS ALERT  {', '.join(a['coins'])}" + ("  (poora market)" if a["market"] else ""),
+             f"Jhukav: {side}", ""]
+    for c in a["coins"]:
+        tech = LAST_TECH.get(c)
+        su = news_surety(a, tech)
+        lines.append(f"{c}  News Surety: {su}% ({sure_label(su)})")
+        lines.append(sure_bar(su))
+        if tech is not None:
+            chart = SIG_NAMES[tech["last_sig"]]
+            if tech["last_sig"] == 0:
+                match = "chart abhi neutral"
+            elif (tech["last_sig"] > 0) == (a["dir"] > 0):
+                match = "✅ news aur chart same side"
+            else:
+                match = "❌ chart ulta hai, wait karo"
+            lines.append(f"Chart: {chart} (Bull {tech['bull']}/8, Bear {tech['bear']}/8), {match}")
+        lines.append("")
+    age = ""
+    if item["pub"]:
+        age = f" · {int((time.time() - item['pub']) // 60)} min pehle"
+    lines += [item["title"], f"{item['source']}{age}", item["link"], "",
+              "Jhukav headline ke shabdon se nikala hai. Trade tabhi socho jab chart signal bhi same side ho."]
+    return "\n".join(lines)
+
+
+def news_once():
+    state = load_state()
+    first = "news_seen" not in state
+    seen = state.get("news_seen", [])
+    seen_set = set(seen)
+    now = time.time()
+    fresh = []
+    for name, url in NEWS_FEEDS:
+        try:
+            items = fetch_feed(name, url)
+        except Exception as e:
+            print("News feed error:", name, e)
+            continue
+        for it in items:
+            if it["id"] in seen_set:
+                continue
+            seen.append(it["id"])
+            seen_set.add(it["id"])
+            if first or (it["pub"] and now - it["pub"] > NEWS_MAX_AGE_MIN * 60):
+                continue
+            a = analyse_news(it)
+            if a:
+                fresh.append((it, a))
+    fresh.sort(key=lambda x: (-int(x[1]["impact"]), -abs(x[1]["score"])))
+    for it, a in fresh[:NEWS_MAX_PER_CHECK]:
+        send_telegram(news_text(it, a))
+        print("Sent NEWS:", a["coins"], a["score"], it["title"][:80])
+    state["news_seen"] = seen[-600:]
+    save_state(state)
+    if first:
+        print("News: pehli baar, purani news yaad kar li, ab se nayi aayengi.")
+
+
 # ---------------- MAIN ----------------
 SIG_NAMES = {2: "STRONG BUY", 1: "BUY", -1: "SELL", -2: "STRONG SELL", 0: "WAIT"}
 
@@ -471,6 +634,7 @@ def check_symbol(symbol, state, step):
     signals, rows, times = compute(ltf, htf)
     last_t = times[-1]
     syms = state["symbols"]
+    LAST_TECH[symbol] = rows[-1]
 
     if symbol not in syms:  # pehli baar: purane signal mat bhejo, bas yaad rakho
         syms[symbol] = last_t
@@ -533,19 +697,30 @@ def main():
     if os.environ.get("LOOP") == "1" or loop_min:
         step = RES_SEC[TIMEFRAME]
         deadline = time.time() + float(loop_min) * 60 if loop_min else None
+        next_candle = 0
         while True:
+            if time.time() >= next_candle:
+                try:
+                    run_once()
+                except Exception as e:  # net chala jaye to bhi loop chalta rahe
+                    print("Error:", e)
+                next_candle = (int(time.time()) // step + 1) * step + 20  # candle close ke 20 sec baad
             try:
-                run_once()
-            except Exception as e:  # net chala jaye to bhi loop chalta rahe
-                print("Error:", e)
+                news_once()
+            except Exception as e:
+                print("News error:", e)
             now = time.time()
-            nxt = (int(now) // step + 1) * step + 20  # candle close ke 20 sec baad
-            if deadline and nxt > deadline:
+            wake = min(next_candle, now + NEWS_EVERY_SEC)
+            if deadline and wake > deadline:
                 print("Loop time pura, agla run chalega.")
                 break
-            time.sleep(max(5, nxt - now))
+            time.sleep(max(5, wake - now))
     else:
         run_once()
+        try:
+            news_once()
+        except Exception as e:
+            print("News error:", e)
 
 
 if __name__ == "__main__":
