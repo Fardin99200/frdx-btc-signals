@@ -1,14 +1,14 @@
 {
   "timeframe": "15m",
   "symbols": {
-    "BTCUSD": 1798813800,
-    "ETHUSD": 1798837200,
+    "BTCUSD": 1798893000,
+    "ETHUSD": 1798893000,
     "SOLUSD": 1798842600,
     "XRPUSD": 1798837200,
     "ZECUSD": 1798849800,
-    "LTCUSD": 1798837200,
+    "LTCUSD": 1798892100,
     "DOGEUSD": 1798813800,
-    "BNBUSD": 1798813800
+    "BNBUSD": 1798893900
   },
   "news_seen": [
     "b431ea497743c593",
@@ -399,6 +399,8 @@
     "5cbf6451ffdc5cd9",
     "4ac7635909cbca5f",
     "d2649195d5fbec89",
-    "ac7632e45ae46722"
+    "ac7632e45ae46722",
+    "b43802af34b66cc8",
+    "15fdb73dc72abab6"
   ]
 }
